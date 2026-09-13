@@ -1,13 +1,12 @@
 {
   "name": "BudgetPro & Debt Manager",
   "short_name": "BudgetPro",
-  "description": "Personal budget, transactions, savings and debt manager.",
-  "start_url": "./",
+  "start_url": "./index.html",
   "scope": "./",
   "display": "standalone",
-  "orientation": "any",
-  "background_color": "#111827",
+  "background_color": "#ffffff",
   "theme_color": "#f9a8c5",
+  "description": "Personal budget, debt, borrower and savings manager",
   "icons": [
     {
       "src": "./icon-192.png",

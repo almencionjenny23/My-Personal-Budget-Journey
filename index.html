@@ -478,6 +478,90 @@
 
 
 <script>
+// BudgetPro background due-date reminder bridge.
+// Reminders are copied to IndexedDB so the service worker can read them while BudgetPro is closed.
+const BP_REMINDER_DB = 'BudgetProRemindersDB';
+const BP_REMINDER_STORE = 'reminders';
+
+function bpOpenReminderDB() {
+  return new Promise((resolve, reject) => {
+    if (!('indexedDB' in window)) return reject(new Error('IndexedDB unavailable'));
+    const req = indexedDB.open(BP_REMINDER_DB, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(BP_REMINDER_STORE)) {
+        db.createObjectStore(BP_REMINDER_STORE, { keyPath: 'id' });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function syncBudgetProBackgroundReminders() {
+  try {
+    const reminders = [];
+    if (typeof getDueReminderItems === 'function') {
+      getDueReminderItems().forEach(item => {
+        const d = item.dueDate instanceof Date ? item.dueDate : new Date(item.dueDate);
+        if (!isNaN(d.getTime())) {
+          // Fire during the due-date day. The service worker may be awakened later by the browser.
+          const at = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 9, 0, 0, 0);
+          reminders.push({
+            id: `loan-${item.type}-${item.id}-${d.getFullYear()}-${d.getMonth()}-${d.getDate()}-${item.installmentIndex ?? 'x'}`,
+            title: `BudgetPro: ${item.label} payment due`,
+            body: `${item.name || item.label} is due today — ${formatCurrency(item.amount || 0)}`,
+            dueAt: at.toISOString(),
+            url: './index.html',
+            kind: item.type
+          });
+        }
+      });
+    }
+    // Calendar events with a same-day reminder are also eligible for background notification.
+    (state.calendarEvents || []).forEach(e => {
+      if (!e || e.reminder === 'none') return;
+      const reminderDays = parseInt(e.reminder ?? 0, 10) || 0;
+      const eventDate = new Date((e.date || '') + 'T00:00:00');
+      if (isNaN(eventDate.getTime())) return;
+      const reminderDate = new Date(eventDate);
+      reminderDate.setDate(reminderDate.getDate() - reminderDays);
+      const at = e.time ? new Date(`${reminderDate.toISOString().slice(0,10)}T${e.time}:00`) : new Date(reminderDate.getFullYear(), reminderDate.getMonth(), reminderDate.getDate(), 9, 0, 0, 0);
+      reminders.push({
+        id: `calendar-${e.id}-${reminderDate.getFullYear()}-${reminderDate.getMonth()}-${reminderDate.getDate()}`,
+        title: `BudgetPro: ${e.title}`,
+        body: reminderDays ? `Reminder: ${e.title} is due in ${reminderDays} day${reminderDays === 1 ? '' : 's'}.` : `Reminder: ${e.title} is due today.`,
+        dueAt: at.toISOString(),
+        url: './index.html',
+        kind: 'calendar'
+      });
+    });
+
+    const db = await bpOpenReminderDB();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(BP_REMINDER_STORE, 'readwrite');
+      const store = tx.objectStore(BP_REMINDER_STORE);
+      store.clear();
+      reminders.forEach(r => store.put(r));
+      tx.oncomplete = resolve;
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+
+    if ('serviceWorker' in navigator) {
+      const reg = await navigator.serviceWorker.ready;
+      if (reg.active) reg.active.postMessage({ type: 'BP_SYNC_REMINDERS' });
+      if (reg.periodicSync) {
+        try { await reg.periodicSync.register('budgetpro-due-reminders', { minInterval: 12 * 60 * 60 * 1000 }); } catch (e) { /* browser may not support/allow periodic sync */ }
+      }
+    }
+  } catch (e) {
+    console.warn('BudgetPro background reminder sync:', e);
+  }
+}
+</script>
+
+<script>
 // BudgetPro PWA: register one service worker for GitHub Pages.
 if ('serviceWorker' in navigator) {
   window.addEventListener('load', function () {
@@ -1918,7 +2002,7 @@ if ('serviceWorker' in navigator) {
                 </button>
             </div>
             <button onclick="enableDueReminderNotifications()" class="w-full mt-2 px-4 py-2 text-[10px] font-bold text-slate-500 hover:text-brand transition">
-                <i class="fa-solid fa-mobile-screen-button mr-1"></i> Enable tablet notifications
+                <i class="fa-solid fa-bell mr-1"></i> Enable background due-date notifications
             </button>
         </div>
     </div>
@@ -2428,6 +2512,10 @@ if ('serviceWorker' in navigator) {
             localStorage.setItem('bp_savings', JSON.stringify(state.savings));
             localStorage.setItem('bp_debts', JSON.stringify(state.debts));
             localStorage.setItem('bp_borrowers', JSON.stringify(state.borrowers));
+            // Keep the service worker's reminder database in sync with the latest saved data.
+            if (typeof syncBudgetProBackgroundReminders === 'function') {
+                syncBudgetProBackgroundReminders();
+            }
         }
 
         function copyBudgetLink() {
@@ -2911,6 +2999,7 @@ if ('serviceWorker' in navigator) {
             renderDashboardDueReminders();
             updateLabels();
             checkCalendarReminders(false);
+            if (typeof syncBudgetProBackgroundReminders === 'function') syncBudgetProBackgroundReminders();
         }
 
         function setPeriodMonth(month) {
@@ -4662,19 +4751,31 @@ if ('serviceWorker' in navigator) {
 
         async function enableDueReminderNotifications() {
             if (!('Notification' in window)) {
-                showToast('Tablet notifications are not supported by this browser.', 'info');
+                showToast('Notifications are not supported by this browser.', 'info');
                 return;
             }
             try {
                 const permission = await Notification.requestPermission();
-                if (permission === 'granted') {
-                    showToast('Tablet notifications enabled!', 'success');
-                    showDueReminderPopup(true);
-                } else {
+                if (permission !== 'granted') {
                     showToast('Notification permission was not enabled.', 'info');
+                    return;
                 }
+                await syncBudgetProBackgroundReminders();
+                try {
+                    const reg = await navigator.serviceWorker.ready;
+                    if (reg.showNotification) {
+                        await reg.showNotification('BudgetPro reminders enabled', {
+                            body: 'You will receive due-date reminders when the browser allows background wake-ups.',
+                            icon: './icon-192.png',
+                            badge: './icon-192.png',
+                            tag: 'budgetpro-reminders-enabled'
+                        });
+                    }
+                } catch (e) {}
+                showToast('Background due-date notifications enabled!', 'success');
             } catch (e) {
-                showToast('Unable to enable tablet notifications in this browser.', 'error');
+                console.error(e);
+                showToast('Unable to enable background notifications in this browser.', 'error');
             }
         }
 
